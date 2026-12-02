@@ -40,7 +40,7 @@ jobs:
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           # Matches `FROM golang:` in the mixer stage of build/cdc_services/Dockerfile.
-          go-version: "1.24.0"
+          go-version: "1.26"
           cache-dependency-path: mixer/go.sum
 
       # The same loop as the Dockerfile's mixer stage, run from the mixer root.
