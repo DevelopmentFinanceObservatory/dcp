@@ -7,7 +7,7 @@ embedding label in the ANN query, reads 2 x @limit candidates, and applies
 the threshold and node type filters in an outer query.
 
 diff --git a/internal/server/spanner/golden/query_builder/vector_search_node.sql b/internal/server/spanner/golden/query_builder/vector_search_node.sql
-index 4c545b0..ee5a388 100644
+index 4c545b0f..ee5a3888 100644
 --- a/internal/server/spanner/golden/query_builder/vector_search_node.sql
 +++ b/internal/server/spanner/golden/query_builder/vector_search_node.sql
 @@ -1,17 +1,28 @@
@@ -49,7 +49,7 @@ index 4c545b0..ee5a388 100644
  		LIMIT 5
 \ No newline at end of file
 diff --git a/internal/server/spanner/golden/query_builder/vector_search_node_all_types.sql b/internal/server/spanner/golden/query_builder/vector_search_node_all_types.sql
-index b42f3e8..af4e04d 100644
+index b42f3e89..af4e04d3 100644
 --- a/internal/server/spanner/golden/query_builder/vector_search_node_all_types.sql
 +++ b/internal/server/spanner/golden/query_builder/vector_search_node_all_types.sql
 @@ -1,14 +1,25 @@
@@ -88,10 +88,10 @@ index b42f3e8..af4e04d 100644
  		LIMIT 5
 \ No newline at end of file
 diff --git a/internal/server/spanner/query_builder.go b/internal/server/spanner/query_builder.go
-index d9146c5..ba40026 100644
+index 0ce82697..ecb309a1 100644
 --- a/internal/server/spanner/query_builder.go
 +++ b/internal/server/spanner/query_builder.go
-@@ -820,12 +820,20 @@ func GetEventCollectionDcidsQuery(placeID, eventType, date string) *spanner.Stat
+@@ -815,12 +815,20 @@ func GetEventCollectionDcidsQuery(placeID, eventType, date string) *spanner.Stat
  	}
  }
  
@@ -113,10 +113,10 @@ index d9146c5..ba40026 100644
  	}
  	var nodeTypeCondition string
 diff --git a/internal/server/spanner/statements.go b/internal/server/spanner/statements.go
-index 88af610..772f6eb 100644
+index d4db30d2..d6cc39d9 100644
 --- a/internal/server/spanner/statements.go
 +++ b/internal/server/spanner/statements.go
-@@ -791,23 +791,40 @@ OR CreationTimestamp > (
+@@ -776,23 +776,40 @@ OR CreationTimestamp > (
  				SELECT 1 FROM UNNEST(node_types) AS t WHERE t IN UNNEST(@node_types)
  			)`,
  	// vectorSearchNode searches for nodes using vector similarity.
@@ -164,4 +164,4 @@ index 88af610..772f6eb 100644
 +			cosine_similarity DESC
  		LIMIT @limit`,
  	checkSVSourceExistence: `		SELECT DISTINCT c.key AS variable, e2.object_id AS source
- 		FROM Cache c
+ 		FROM KeyValueStore c
