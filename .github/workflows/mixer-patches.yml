@@ -1,10 +1,10 @@
 name: Mixer patches
 
 # ONE/DFO: applies custom_dc/dfo/patches/mixer/*.patch to the pinned mixer
-# submodule and runs the build and the Spanner tests on the result, so a patch
-# that stops applying or breaks a test fails the pull request instead of the
-# image build. Runs only when a patch, the mixer pointer, or the Dockerfile
-# changes. A draft pull request runs nothing.
+# submodule and runs the build and the util, redis and Spanner tests on the
+# result, so a patch that stops applying or breaks a test fails the pull
+# request instead of the image build. Runs only when a patch, the mixer
+# pointer, or the Dockerfile changes. A draft pull request runs nothing.
 
 on:
   pull_request:
@@ -62,4 +62,4 @@ jobs:
 
       - name: Test
         working-directory: mixer
-        run: go test ./internal/server/spanner/...
+        run: go test ./internal/util/... ./internal/server/redis/... ./internal/server/spanner/...
