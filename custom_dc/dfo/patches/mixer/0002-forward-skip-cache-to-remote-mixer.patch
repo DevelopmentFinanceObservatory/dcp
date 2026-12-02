@@ -1,0 +1,84 @@
+Forward X-Skip-Cache to the remote mixer.
+
+FetchRemote sets X-Skip-Cache: true on the remote mixer request when the
+incoming request carries it, so the caller bypasses the remote mixer's
+response cache (api.datacommons.org for a custom instance) as well as this
+mixer's Redis cache. The RemoteMixerCall log line records whether the bypass
+was forwarded.
+
+diff --git a/internal/util/util.go b/internal/util/util.go
+index 549f790..690ac0f 100644
+--- a/internal/util/util.go
++++ b/internal/util/util.go
+@@ -750,7 +750,13 @@ func FetchRemote(
+ 	if surface, _ := GetMetadata(ctx); surface != "" {
+ 		request.Header.Set("X-Surface", surface)
+ 	}
+-	slog.Info(fmt.Sprintf("[DC][RemoteMixerCall] url=%s", url), "url", url)
++	// Pass the cache bypass on, so a caller can skip the remote mixer's
++	// response cache as well as this mixer's.
++	skipCache := IsHeaderTrue(ctx, XSkipCache)
++	if skipCache {
++		request.Header.Set(XSkipCache, "true")
++	}
++	slog.Info(fmt.Sprintf("[DC][RemoteMixerCall] url=%s", url), "url", url, "skipCache", skipCache)
+ 	response, err := httpClient.Do(request)
+ 	if err != nil {
+ 		return err
+diff --git a/internal/util/util_test.go b/internal/util/util_test.go
+index eaba399..8101488 100644
+--- a/internal/util/util_test.go
++++ b/internal/util/util_test.go
+@@ -583,6 +583,7 @@ func TestFetchRemote(t *testing.T) {
+ 		checkHeader       bool
+ 		wantSurfaceHeader string
+ 		wantRemoteHeader  string
++		wantSkipCache     string
+ 		wantNodeName      string
+ 	}{
+ 		{
+@@ -626,14 +627,33 @@ func TestFetchRemote(t *testing.T) {
+ 			wantSurfaceHeader: "mcp-server",
+ 			wantRemoteHeader:  "true",
+ 		},
++		{
++			name:             "skip cache header forwarded when the incoming request asks for it",
++			ctx:              metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-skip-cache", "true")),
++			statusCode:       http.StatusOK,
++			responseBody:     `{}`,
++			checkHeader:      true,
++			wantRemoteHeader: "true",
++			wantSkipCache:    "true",
++		},
++		{
++			name:             "skip cache header absent when the incoming value is false",
++			ctx:              metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-skip-cache", "false")),
++			statusCode:       http.StatusOK,
++			responseBody:     `{}`,
++			checkHeader:      true,
++			wantRemoteHeader: "true",
++			wantSkipCache:    "",
++		},
+ 	}
+ 
+ 	for _, tc := range tests {
+ 		t.Run(tc.name, func(t *testing.T) {
+-			var gotSurfaceHeader, gotRemoteHeader string
++			var gotSurfaceHeader, gotRemoteHeader, gotSkipCache string
+ 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 				gotSurfaceHeader = r.Header.Get("X-Surface")
+ 				gotRemoteHeader = r.Header.Get("X-Remote")
++				gotSkipCache = r.Header.Get("X-Skip-Cache")
+ 				w.Header().Set("Content-Type", "application/json")
+ 				w.WriteHeader(tc.statusCode)
+ 				_, _ = w.Write([]byte(tc.responseBody))
+@@ -671,6 +691,9 @@ func TestFetchRemote(t *testing.T) {
+ 				if gotRemoteHeader != tc.wantRemoteHeader {
+ 					t.Errorf("got X-Remote header %q, want %q", gotRemoteHeader, tc.wantRemoteHeader)
+ 				}
++				if gotSkipCache != tc.wantSkipCache {
++					t.Errorf("got X-Skip-Cache header %q, want %q", gotSkipCache, tc.wantSkipCache)
++				}
+ 			}
+ 
+ 			if tc.wantNodeName != "" {
