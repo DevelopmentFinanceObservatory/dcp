@@ -17,7 +17,7 @@ Cloud Run :8080
     └── nginx
          ├── /              → website        :7070
          ├── /core/api/     → mixer          :8081
-         ├── /mcp           → MCP server     :8082
+         ├── /mcp           → mixer          :8081
          ├── /prototype     → Next.js        :3000
          ├── /api/search/   → Next.js        :3000 (rewritten to the website, which proxies to dfo-apis)
          └── /api/datasets  → Next.js        :3000 (rewritten to the website, which proxies to dfo-apis)
@@ -258,7 +258,7 @@ An upstream sync can conflict only on upstream-tracked files DFO modifies, adds,
 
 ### Mixer patches
 
-`custom_dc/dfo/patches/mixer/` holds DFO changes to the mixer, as `git diff` patches against the pinned `mixer` submodule commit with paths relative to the mixer root. The Dockerfile's `mixer` stage applies every `*.patch` there, in file-name order, with `git apply` before `go build`, and a patch that does not apply fails the build. The `mixer-patches` workflow (`.github/workflows/mixer-patches.yml`) repeats that on pull requests that touch the patches, the `mixer` pointer, or the Dockerfile, then runs `go build ./...` and `go test ./internal/server/spanner/...` at Go 1.24.0. Number the files (`0001-...`) and start each with a short description of the change.
+`custom_dc/dfo/patches/mixer/` holds DFO changes to the mixer, as `git diff` patches against the pinned `mixer` submodule commit with paths relative to the mixer root. The Dockerfile's `mixer` stage applies every `*.patch` there, in file-name order, with `git apply` before `go build`, and a patch that does not apply fails the build. The `mixer-patches` workflow (`.github/workflows/mixer-patches.yml`) repeats that on pull requests that touch the patches, the `mixer` pointer, or the Dockerfile, then runs `go build ./...` and `go test ./internal/server/spanner/...` at Go 1.26, the version the Dockerfile's `golang:1.26-bookworm` stage builds with. Number the files (`0001-...`) and start each with a short description of the change.
 
 A sync that moves the `mixer` pointer must re-check every patch against the new commit. Copy the mixer sources to a scratch directory outside the submodule, run `git apply --check` for each patch there, then `go build ./...` and `go test` on the packages the patch touches. When a patch no longer applies, rebuild it on the new commit. When upstream already carries the change, `git apply --check --reverse` succeeds on the new commit. Delete the patch file in the sync PR.
 
@@ -290,9 +290,9 @@ To write a patch, edit the scratch copy, regenerate any golden files the change 
 `DEBUG=true` swaps `node server.js` for `npm run dev` (hot reload); both run under
 the same supervisor.
 
-The subshell loops forever and never exits on its own, so `run.sh`'s `wait -n` never sees it die. A Next.js crash restarts Next in ~2 seconds without affecting the mixer, website, or MCP process. The DC site stays up.
+The subshell loops forever and never exits on its own, so `run.sh`'s `wait -n` never sees it die. A Next.js crash restarts Next in ~2 seconds without affecting the mixer or the website. The DC site stays up.
 
-A crash in a DC service (mixer, Envoy, website, or MCP) still hits `wait -n` and exits the container, triggering a Cloud Run restart. That is upstream's intended behaviour and is unchanged.
+A crash in a DC service (mixer, Envoy, or website) still hits `wait -n` and exits the container, triggering a Cloud Run restart. That is upstream's intended behaviour and is unchanged.
 
 ---
 
@@ -358,7 +358,7 @@ Look for `server.js` in `.next/standalone/`. Then confirm the Dockerfile `COPY -
 
 **Container fails to start the Next.js process**
 
-The runner base image (`datacommons-services-runtime`) has **no `node` in its PATH**, so `start.sh`'s `node server.js` would fail on its own. The Dockerfile therefore copies the `node:20` binary into the runtime image:
+The runner base image (`python:3.11.14-slim`) has **no `node` in its PATH**, so `start.sh`'s `node server.js` would fail on its own. The Dockerfile therefore copies the `node:20` binary into the runtime image:
 
 ```dockerfile
 COPY --from=dfo-dcp /usr/local/bin/node /usr/local/bin/node
@@ -367,8 +367,8 @@ COPY --from=dfo-dcp /usr/local/bin/node /usr/local/bin/node
 This is required, not optional. You can confirm the base still lacks node with:
 
 ```
-$ docker run --rm gcr.io/datcom-ci/datacommons-services-runtime:2024-08-08 node --version
+$ docker run --rm python:3.11.14-slim node --version
 # exec: "node": executable file not found in $PATH
 ```
 
-The copy is ABI-safe because both the build stage (`node:20`) and the runtime base are Debian 12 (bookworm, glibc 2.36), and the base already ships `libstdc++`/`libgcc`. The `node` binary is dynamically linked, not static — so if a future runtime base bumps glibc or drops those libs, re-check with `ldd /usr/local/bin/node` inside the runner before deploying.
+The copy is ABI-safe. The build stage (`node:20`) is Debian 12 (glibc 2.36) and the runtime base is Debian 13 (glibc 2.41). A newer glibc runs binaries built against an older one, and the base ships `libstdc++` and `libgcc`. The `node` binary is dynamically linked, so when the runtime base changes, run `ldd /usr/local/bin/node` inside the runner before deploying.
