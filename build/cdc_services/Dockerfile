@@ -204,8 +204,9 @@ COPY --from=dfo-dcp /workspace/custom_dc/dfo/prototypes/.next/static     /worksp
 COPY --from=dfo-dcp /workspace/custom_dc/dfo/prototypes/public           /workspace/custom_dc/dfo/prototypes/public
 COPY custom_dc/dfo/start.sh custom_dc/dfo/nginx-app.conf      /workspace/custom_dc/dfo/
 # The runtime base ships no `node` binary, so copy it from the build stage.
-# Both stages are Debian 12 (bookworm, glibc 2.36) and the base already has
-# libstdc++/libgcc, so the binary is ABI-compatible. (Verified by probe.)
+# node:20 builds against Debian 12 (glibc 2.36). The python:3.11.14-slim
+# runtime is Debian 13 (glibc 2.41) and ships libstdc++ and libgcc, and a
+# newer glibc runs binaries built against an older one.
 COPY --from=dfo-dcp /usr/local/bin/node /usr/local/bin/node
 # <<< DFO bake-in <<<
 

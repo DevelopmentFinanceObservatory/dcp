@@ -17,7 +17,7 @@ Cloud Run :8080
     └── nginx
          ├── /              → website        :7070
          ├── /core/api/     → mixer          :8081
-         ├── /mcp           → MCP server     :8082
+         ├── /mcp           → mixer          :8081
          ├── /prototype     → Next.js        :3000
          ├── /api/search/   → Next.js        :3000 (rewritten to the website, which proxies to dfo-apis)
          └── /api/datasets  → Next.js        :3000 (rewritten to the website, which proxies to dfo-apis)
@@ -290,9 +290,9 @@ To write a patch, edit the scratch copy, regenerate any golden files the change 
 `DEBUG=true` swaps `node server.js` for `npm run dev` (hot reload); both run under
 the same supervisor.
 
-The subshell loops forever and never exits on its own, so `run.sh`'s `wait -n` never sees it die. A Next.js crash restarts Next in ~2 seconds without affecting the mixer, website, or MCP process. The DC site stays up.
+The subshell loops forever and never exits on its own, so `run.sh`'s `wait -n` never sees it die. A Next.js crash restarts Next in ~2 seconds without affecting the mixer or the website. The DC site stays up.
 
-A crash in a DC service (mixer, Envoy, website, or MCP) still hits `wait -n` and exits the container, triggering a Cloud Run restart. That is upstream's intended behaviour and is unchanged.
+A crash in a DC service (mixer, Envoy, or website) still hits `wait -n` and exits the container, triggering a Cloud Run restart. That is upstream's intended behaviour and is unchanged.
 
 ---
 
