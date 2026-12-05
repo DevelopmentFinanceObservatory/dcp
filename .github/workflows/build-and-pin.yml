@@ -59,6 +59,9 @@ permissions:
 jobs:
   build-and-pin:
     runs-on: ubuntu-latest
+    # A cold build with a full mode=max cache export, which follows any base
+    # image digest change, takes longer than a warm one.
+    timeout-minutes: 90
     environment: ${{ inputs.environment }}
     env:
       # The registry path without a tag, for the image itself.
@@ -130,6 +133,7 @@ jobs:
           # import/ isn't used here but recursive costs little and matches
           # `just build`.
           submodules: recursive
+          persist-credentials: false
 
       - name: Authenticate to GCP
         id: auth
@@ -203,11 +207,13 @@ jobs:
 
       - name: Resolve image digest
         id: digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           # docker/build-push-action's digest output is buildx's
           # containerimage.digest, already in "sha256:<hex>" form -- adding
           # our own sha256: prefix here would double it.
-          echo "image=${IMAGE_PATH}@${{ steps.build.outputs.digest }}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_PATH}@${DIGEST}" >> "$GITHUB_OUTPUT"
 
       # workflow_dispatch can run from any ref, and this job's App token
       # isn't ref-scoped, so the real boundary is the environment's
@@ -237,6 +243,10 @@ jobs:
           ref: ${{ inputs.infra-base }}
           token: ${{ steps.app-token.outputs.token }}
           path: infra-repo
+          # Every write to the infra repo goes through `gh api` and `gh pr`
+          # with GH_TOKEN; git in infra-repo only reads and stages locally,
+          # so the App token stays out of .git/config.
+          persist-credentials: false
 
       - name: Rewrite the pin line
         id: rewrite
@@ -379,11 +389,15 @@ jobs:
 
       - name: Job summary
         if: always()
+        env:
+          TAG_REF: ${{ steps.target.outputs.image }}
+          IMAGE_REF: ${{ steps.digest.outputs.image }}
+          PR_URL: ${{ steps.pin.outputs.pr_url }}
         run: |
           {
             echo "### dcp ${TIER} deploy"
             echo ""
-            echo "- Image tag: \`${{ steps.target.outputs.image }}\`"
-            echo "- Image digest (pinned): \`${{ steps.digest.outputs.image }}\`"
-            echo "- Pin PR: ${{ steps.pin.outputs.pr_url }}"
+            echo "- Image tag: \`${TAG_REF}\`"
+            echo "- Image digest (pinned): \`${IMAGE_REF}\`"
+            echo "- Pin PR: ${PR_URL}"
           } >> "$GITHUB_STEP_SUMMARY"

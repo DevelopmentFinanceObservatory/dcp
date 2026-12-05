@@ -704,6 +704,13 @@ check-overrides website base="":
         echo "All overridden/seam files are up to date with upstream."
     fi
 
+# ── CI ────────────────────────────────────────────────
+
+# Lint .github/ with actionlint and zizmor, as ci.yml's workflow-lint job does
+workflow-lint:
+    docker run --rm --volume "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color
+    uvx zizmor==1.33.1 --offline .github
+
 # ── Internal ──────────────────────────────────────────
 
 _check-env:

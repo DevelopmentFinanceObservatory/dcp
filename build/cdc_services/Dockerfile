@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# ONE/DFO: Each base image is pinned to its multi-arch index digest. To move a
+# pin, take the `Digest` line of `docker buildx imagetools inspect <tag>`.
+# Dependabot's docker updates bump the digests.
+
 # #### Stage 1: Build mixer. ####
-FROM golang:1.26-bookworm AS mixer
+FROM golang:1.26-bookworm@sha256:ea47ee45f1284d60f9cc09cb2c3bb4f508c256b640bd8bb30342ff13d1adcb52 AS mixer
 
 WORKDIR /workspace
 
@@ -59,7 +63,7 @@ RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/mixer cmd/main.go
 
 
 # #### Stage 2: Build python server (website). ####
-FROM --platform=linux/amd64 python:3.11.14-slim as py-servers
+FROM --platform=linux/amd64 python:3.11.14-slim@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39 as py-servers
 
 ARG PIP_DISABLE_PIP_VERSION_CHECK=1
 ARG PIP_NO_CACHE_DIR=1
@@ -87,7 +91,10 @@ COPY shared/. ./shared/
 
 
 # #### Stage 3: Build static website assets. ####
-FROM --platform=linux/amd64 node:20 as static
+# ONE/DFO: Stays on Node 20 because canvas 2.11.2 in static/package.json has no
+# prebuilt binaries past Node 20. Move it to Node 24 in the upstream sync that
+# moves canvas to devDependencies. Only the built assets leave this stage.
+FROM --platform=linux/amd64 node:20@sha256:8f693eaa7e0a8e71560c9a82b55fd54c2ae920a2ba5d2cde28bac7d1c01c9ba5 as static
 
 WORKDIR /workspace
 
@@ -115,13 +122,14 @@ RUN npm run-script build
 # >>> DFO bake-in (custom_dc/dfo) >>>
 # ONE/DFO: Build the DFO prototyping Next.js app (custom_dc/dfo/prototypes).
 # Isolated stage; upstream never edits this. See custom_dc/dfo/README.md.
-FROM --platform=linux/amd64 node:20 AS dfo-dcp
+FROM --platform=linux/amd64 node:24-bookworm@sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc AS dfo-dcp
 
 WORKDIR /workspace/custom_dc/dfo/prototypes
 
 # Copy manifests first for layer caching; then install (full — next build needs devDeps).
+# No dependency needs its install scripts for the build or at runtime.
 COPY custom_dc/dfo/prototypes/package.json custom_dc/dfo/prototypes/package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts
 
 # Copy source and build the standalone bundle.
 COPY custom_dc/dfo/prototypes/ ./
@@ -141,11 +149,11 @@ RUN npm run build
 # <<< DFO bake-in <<<
 
 # #### Stage 4: Envoy binary. ####
-FROM --platform=linux/amd64 envoyproxy/envoy:v1.31.0 AS envoy
+FROM --platform=linux/amd64 envoyproxy/envoy:v1.31.0@sha256:2bf7f042e3960e3904864cb09c174498e20a06859a5c394b7e3a6528a649b1da AS envoy
 
 
 # #### Final stage: Runtime env. ####
-FROM --platform=linux/amd64 python:3.11.14-slim AS runner
+FROM --platform=linux/amd64 python:3.11.14-slim@sha256:c8271b1f627d0068857dce5b53e14a9558603b527e46f1f901722f935b786a39 AS runner
 
 # Copy envoy binary.
 COPY --from=envoy /usr/local/bin/envoy /usr/local/bin/envoy
@@ -204,9 +212,9 @@ COPY --from=dfo-dcp /workspace/custom_dc/dfo/prototypes/.next/static     /worksp
 COPY --from=dfo-dcp /workspace/custom_dc/dfo/prototypes/public           /workspace/custom_dc/dfo/prototypes/public
 COPY custom_dc/dfo/start.sh custom_dc/dfo/nginx-app.conf      /workspace/custom_dc/dfo/
 # The runtime base ships no `node` binary, so copy it from the build stage.
-# node:20 builds against Debian 12 (glibc 2.36). The python:3.11.14-slim
-# runtime is Debian 13 (glibc 2.41) and ships libstdc++ and libgcc. A newer
-# glibc runs binaries built against an older one.
+# The dfo-dcp stage (node:24-bookworm) is Debian 12 (glibc 2.36). The
+# python:3.11.14-slim runtime is Debian 13.3 (glibc 2.41) and ships libstdc++
+# and libgcc. A newer glibc runs binaries built against an older one.
 COPY --from=dfo-dcp /usr/local/bin/node /usr/local/bin/node
 # <<< DFO bake-in <<<
 

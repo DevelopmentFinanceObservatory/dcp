@@ -25,7 +25,7 @@ Cloud Run :8080
 
 ### How the bake-in works
 
-1. A `dfo-dcp` Docker build stage (`FROM node:20`) runs `npm ci` and `next build` in `custom_dc/dfo/prototypes/`, producing a standalone bundle at `.next/standalone/`.
+1. A `dfo-dcp` Docker build stage (`FROM node:24-bookworm`) runs `npm ci --ignore-scripts` and `next build` in `custom_dc/dfo/prototypes/`, producing a standalone bundle at `.next/standalone/`.
 2. Three `COPY --from=dfo-dcp` lines in the runner stage copy `standalone/`, `.next/static/`, and `public/` into `/workspace/custom_dc/dfo/prototypes/`.
 3. `start.sh` is sourced by `run.sh` just before `wait -n`. It starts the standalone server (`node /workspace/custom_dc/dfo/prototypes/server.js`) under a self-restarting supervisor subshell.
 4. `nginx-app.conf` is included by `nginx.conf` via glob (`include …/nginx-*.conf;`) and adds the `/prototype`, `/api/search/`, and `/api/datasets` location blocks and turns on gzip (level 1) for JSON, CSV, and SDMX CSV responses.
@@ -52,7 +52,7 @@ The hooks never change after they are written, so they rarely conflict on upstre
 - **`just`** — task runner ([just.systems](https://just.systems))
 - **Docker with buildx** — for building the image
 - **`gcloud` authenticated** — `gcloud auth login` (for `just env`'s Secret Manager pull) and `gcloud auth application-default login` (ADC, mounted into the container at runtime)
-- **Node 20** — only for `just typecheck` on the host; not needed for Docker-only workflows
+- **Node 24** — only for `just typecheck` on the host; not needed for Docker-only workflows
 - **`env.list`** — created by `just env` (see below)
 
 ---
@@ -258,7 +258,7 @@ An upstream sync can conflict only on upstream-tracked files DFO modifies, adds,
 
 ### Mixer patches
 
-`custom_dc/dfo/patches/mixer/` holds DFO changes to the mixer, as `git diff` patches against the pinned `mixer` submodule commit with paths relative to the mixer root. The Dockerfile's `mixer` stage applies every `*.patch` there, in file-name order, with `git apply` before `go build`, and a patch that does not apply fails the build. The `mixer-patches` workflow (`.github/workflows/mixer-patches.yml`) repeats that on pull requests that touch the patches, the `mixer` pointer, or the Dockerfile, then runs `go build ./...` and `go test ./internal/server/spanner/...` at Go 1.26, the version the Dockerfile's `golang:1.26-bookworm` stage builds with. Number the files (`0001-...`) and start each with a short description of the change.
+`custom_dc/dfo/patches/mixer/` holds DFO changes to the mixer, as `git diff` patches against the pinned `mixer` submodule commit with paths relative to the mixer root. The Dockerfile's `mixer` stage applies every `*.patch` there, in file-name order, with `git apply` before `go build`, and a patch that does not apply fails the build. The `mixer-patches` job in `.github/workflows/ci.yml` repeats that on pull requests that touch the patches, the `mixer` pointer, or the Dockerfile, then runs `go build ./...` and `go test ./internal/server/spanner/...` at Go 1.26, the version the Dockerfile's `golang:1.26-bookworm` stage builds with. Number the files (`0001-...`) and start each with a short description of the change.
 
 A sync that moves the `mixer` pointer must re-check every patch against the new commit. Copy the mixer sources to a scratch directory outside the submodule, run `git apply --check` for each patch there, then `go build ./...` and `go test` on the packages the patch touches. When a patch no longer applies, rebuild it on the new commit. When upstream already carries the change, `git apply --check --reverse` succeeds on the new commit. Delete the patch file in the sync PR.
 
@@ -326,7 +326,7 @@ A crash in a DC service (mixer, Envoy, or website) still hits `wait -n` and exit
 
 | Upstream file                   | What DFO added                                                                                                                                                                                                                |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `build/cdc_services/Dockerfile` | `# >>> DFO bake-in >>>` blocks (a `git apply` loop over `custom_dc/dfo/patches/mixer/` in the `mixer` stage, a `node:20 AS dfo-dcp` build stage over `custom_dc/dfo/prototypes/` + a COPY block into the runner — standalone bundle, `.next/static`, `public`, `start.sh`/`nginx-app.conf`, `node` binary) |
+| `build/cdc_services/Dockerfile` | `# >>> DFO bake-in >>>` blocks (a `git apply` loop over `custom_dc/dfo/patches/mixer/` in the `mixer` stage, a `node:24-bookworm AS dfo-dcp` build stage over `custom_dc/dfo/prototypes/` + a COPY block into the runner — standalone bundle, `.next/static`, `public`, `start.sh`/`nginx-app.conf`, `node` binary) |
 | `build/cdc_services/run.sh`     | One guarded line before `wait -n`: `[ -f /workspace/custom_dc/dfo/start.sh ] && source /workspace/custom_dc/dfo/start.sh`                                                                                                     |
 | `build/cdc_services/nginx.conf` | One include line inside `server {}`: `include /workspace/custom_dc/*/nginx-*.conf;` (covers `custom_dc/dfo/nginx-app.conf`)                                                                                                   |
 
@@ -358,7 +358,7 @@ Look for `server.js` in `.next/standalone/`. Then confirm the Dockerfile `COPY -
 
 **Container fails to start the Next.js process**
 
-The runner base image (`python:3.11.14-slim`) has **no `node` in its PATH**, so `start.sh`'s `node server.js` would fail on its own. The Dockerfile therefore copies the `node:20` binary into the runtime image:
+The runner base image (`python:3.11.14-slim`) has **no `node` in its PATH**, so `start.sh`'s `node server.js` would fail on its own. The Dockerfile therefore copies the `node` binary from the `dfo-dcp` stage (`node:24-bookworm`) into the runtime image:
 
 ```dockerfile
 COPY --from=dfo-dcp /usr/local/bin/node /usr/local/bin/node
@@ -371,4 +371,4 @@ $ docker run --rm python:3.11.14-slim node --version
 # exec: "node": executable file not found in $PATH
 ```
 
-The copy is ABI-safe. The build stage (`node:20`) is Debian 12 (glibc 2.36) and the runtime base is Debian 13 (glibc 2.41). A newer glibc runs binaries built against an older one, and the base ships `libstdc++` and `libgcc`. The `node` binary is dynamically linked, so when the runtime base changes, run `ldd /usr/local/bin/node` inside the runner before deploying.
+The copy is ABI-safe. The `dfo-dcp` stage (`node:24-bookworm`) is Debian 12 (glibc 2.36) and the runtime base is Debian 13.3 (glibc 2.41). A newer glibc runs binaries built against an older one, and the base ships `libstdc++` and `libgcc`. The `node` binary is dynamically linked, so when the runtime base changes, run `ldd /usr/local/bin/node` inside the runner before deploying.
