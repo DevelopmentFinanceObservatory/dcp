@@ -32,7 +32,15 @@ The loop is short.
 1. Branch off `dev`. Name it `feat/<feature>`.
 
 2. Build the change, run the tests, open a PR into `dev`. `ci.yml` runs
-   typecheck and tests on `custom_dc/dfo/prototypes`.
+   typecheck, tests, and a production build on `custom_dc/dfo/prototypes`,
+   and lints the workflows with actionlint and zizmor (`just workflow-lint`
+   runs the same pair locally). A PR that touches a mixer patch, the `mixer`
+   pointer, or the Dockerfile also applies the patches and runs the mixer's
+   Spanner tests. A PR that touches a path the image copies (upstream code,
+   the Dockerfile, the prototypes' `package.json`, `package-lock.json` or
+   `next.config.mjs`) also builds the image without pushing it. The `ci`
+   check passes only when every job does. A draft PR runs nothing and its
+   `ci` check fails until it is marked ready.
 
 3. On merge, `deploy-dev.yml` builds the image, pushes it to Artifact
    Registry, and opens a PR into infra's `dev` branch that moves the

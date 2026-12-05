@@ -7,6 +7,17 @@ name: Deploy prod
 on:
   push:
     branches: [main]
+    # Files that never reach the image or this deploy path. A denylist, since
+    # an allowlist would drift from the Dockerfile's COPY lines. A push that
+    # touches any other file deploys, and when GitHub cannot compute the diff
+    # the workflow runs.
+    paths-ignore:
+      - "*.md"
+      - docs/**
+      - .github/ISSUE_TEMPLATE/**
+      - .github/dependabot.yml
+      - .github/workflows/ci.yml
+      - deploy/README.md
   workflow_dispatch: {}
 
 # Cancels an older run still mid-build so it can't push a stale pin after a
@@ -17,15 +28,21 @@ concurrency:
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   checks:
-    uses: ./.github/workflows/checks.yml
+    uses: ./.github/workflows/checks.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form
 
   build-and-deploy:
     needs: checks
-    uses: ./.github/workflows/build-and-pin.yml
+    # id-token: write lets build-and-pin.yml authenticate to GCP through WIF.
+    permissions:
+      contents: read
+      id-token: write
+    # secrets-inherit: the called job reads its secrets from the environment
+    # it declares, which a caller cannot pass by name. self-repository:
+    # actionlint 1.7.12 rejects the $/ form.
+    uses: ./.github/workflows/build-and-pin.yml # zizmor: ignore[secrets-inherit,self-repository]
     # A called workflow sees no secrets, its environment's included, without this.
     secrets: inherit
     with:

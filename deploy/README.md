@@ -148,6 +148,12 @@ The `dev` ruleset requires a pull request with zero approvals and the
 its context string and stops it reporting, which blocks every PR with no
 visible error. Update the ruleset in the same PR as any job rename.
 
+ci.yml's `ci` job passes only when every other job in that workflow
+succeeds, `checks / prototypes` included, and fails on a draft. It is the
+check both rulesets should require. On `dev` it replaces
+`checks / prototypes`, and on `main`, which requires no check today, it is
+a new requirement.
+
 ## Repo-side prerequisites
 
 - The vars/secrets table above, populated on the `dev` Environment.
