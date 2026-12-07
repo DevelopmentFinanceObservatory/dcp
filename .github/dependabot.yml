@@ -1,0 +1,54 @@
+# ONE/DFO: version updates for the DFO-owned manifests and the base image
+# digests in build/cdc_services/Dockerfile (an upstream seam file, so a sync
+# that changes a FROM line conflicts and is resolved by hand). Upstream-owned
+# manifests (static, packages/*, server, nl_server) take their version bumps
+# through the upstream sync. Dependabot security updates, enabled in the
+# repository settings, still open pull requests for their alerts.
+#
+# Every ecosystem waits 7 days after a release before proposing it.
+
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /custom_dc/dfo/prototypes
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    open-pull-requests-limit: 10
+    groups:
+      prototypes-minor-and-patch:
+        update-types: [minor, patch]
+
+  # Bumps the base image digests in build/cdc_services/Dockerfile.
+  - package-ecosystem: docker
+    directory: /build/cdc_services
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    ignore:
+      # The website's Python servers target 3.11.
+      - dependency-name: python
+        update-types: [version-update:semver-minor, version-update:semver-major]
+      # Moves with the mixer's go.mod and the setup-go version in ci.yml's
+      # mixer-patches job.
+      - dependency-name: golang
+        update-types: [version-update:semver-minor, version-update:semver-major]
+      # Covers both Node stages: dfo-dcp moves with the node-version in
+      # checks.yml, and static with upstream's Dockerfile.
+      - dependency-name: node
+        update-types: [version-update:semver-major]
+      # Upstream's choice.
+      - dependency-name: envoyproxy/envoy
+        update-types: [version-update:semver-minor, version-update:semver-major]

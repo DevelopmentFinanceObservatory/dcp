@@ -1,18 +1,26 @@
 name: CI
 
-# ONE/DFO: runs checks.yml (the DFO-owned lint/typecheck/test jobs) on pull
-# requests into dev and main.
+# ONE/DFO: checks for pull requests into dev and main.
 #
-# A draft pull request runs nothing; marking it ready starts the run. A push
-# to dev has no run here, because deploy-dev.yml runs checks.yml on the merged
-# tree before it builds.
+#   checks         checks.yml: typecheck, test, and build custom_dc/dfo/prototypes.
+#   changes        lists the pull request's files and decides which of the two
+#                  jobs below have work to do.
+#   mixer-patches  applies custom_dc/dfo/patches/mixer/*.patch to the pinned
+#                  mixer submodule, then builds and runs the Spanner tests.
+#   image          builds build/cdc_services/Dockerfile without pushing.
+#   workflow-lint  actionlint and zizmor over .github/.
+#   ci             passes only when every job above succeeded. This is the one
+#                  check the branch rulesets should require.
 #
-# Does not build the Docker image. build/cdc_services/Dockerfile compiles
-# the Go mixer, installs the website's Python venv, builds the website's
-# static assets, and runs a Next.js production build, in four build stages
-# -- several minutes even with cache, so it only runs on push to a deploy
-# branch, in deploy-dev.yml and deploy-prod.yml, with a registry-backed
-# cache to keep that path fast.
+# mixer-patches and image gate each step on the `changes` outputs, so a pull
+# request that touches none of their paths runs only a one-line echo step and
+# the job still reports success. A job-level `if` would report "skipped" instead.
+#
+# A draft pull request runs nothing, and `ci` fails with a message asking for
+# it to be marked ready. Marking it ready starts the run. `ci` runs on drafts
+# because GitHub counts a skipped required check as passing. A push to dev has
+# no run here, because deploy-dev.yml runs checks.yml on the merged tree
+# before it builds.
 
 on:
   pull_request:
@@ -23,7 +31,223 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   checks:
     if: github.event.pull_request.draft != true
-    uses: ./.github/workflows/checks.yml
+    uses: ./.github/workflows/checks.yml # zizmor: ignore[self-repository] actionlint 1.7.12 rejects the $/ form
+
+  changes:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      mixer: ${{ steps.filter.outputs.mixer }}
+      image: ${{ steps.filter.outputs.image }}
+    steps:
+      # Lists files through the API, so no checkout or deep fetch. The
+      # endpoint returns at most 3000 files. When it lists fewer than the
+      # pull request's changed_files (an upstream sync can be larger), every
+      # output is true. An API error fails the job, and with it `ci`.
+      - name: Match changed paths
+        id: filter
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CHANGED_FILES: ${{ github.event.pull_request.changed_files }}
+        run: |
+          set -euo pipefail
+          # One line per file: the path, a tab, and the old path of a rename.
+          listing="$(gh api --paginate "repos/${REPO}/pulls/${PR_NUMBER}/files?per_page=100" \
+            --jq '.[] | [.filename, (.previous_filename // "")] | @tsv')"
+
+          listed=0
+          mixer=false
+          image=false
+          while IFS=$'\t' read -r path previous; do
+            [ -n "$path" ] || continue
+            listed=$((listed + 1))
+            for f in "$path" "$previous"; do
+              # Paths whose change can break a mixer patch.
+              case "$f" in
+                custom_dc/dfo/patches/mixer/* | mixer | build/cdc_services/Dockerfile | .github/workflows/ci.yml)
+                  mixer=true ;;
+              esac
+              # Paths the Dockerfile copies, plus this workflow. Prototypes
+              # source changes are covered by the `prototypes` job's build;
+              # only its manifests trigger the image build here.
+              case "$f" in
+                build/cdc_services/* | server/* | shared/* | static/* | packages/* | \
+                  custom_dc/dfo/prototypes/package.json | custom_dc/dfo/prototypes/package-lock.json | \
+                  custom_dc/dfo/prototypes/next.config.mjs | \
+                  custom_dc/dfo/start.sh | custom_dc/dfo/nginx-app.conf | custom_dc/dfo/patches/mixer/* | \
+                  mixer | web_app.py | .dockerignore | .github/workflows/ci.yml)
+                  image=true ;;
+              esac
+            done
+          done <<< "$listing"
+
+          echo "Listed ${listed} of ${CHANGED_FILES} changed files."
+          if [ "$listed" -lt "$CHANGED_FILES" ]; then
+            echo "::notice::The files API listed ${listed} of ${CHANGED_FILES} files; running every job."
+            mixer=true
+            image=true
+          fi
+          echo "mixer=${mixer} image=${image}"
+          {
+            echo "mixer=${mixer}"
+            echo "image=${image}"
+          } >> "$GITHUB_OUTPUT"
+
+  mixer-patches:
+    needs: changes
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUN: ${{ needs.changes.outputs.mixer }}
+    steps:
+      - name: Nothing to check
+        if: env.RUN != 'true'
+        run: echo "No mixer patch, mixer pointer, or Dockerfile change."
+
+      - if: env.RUN == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          submodules: false
+          persist-credentials: false
+
+      # Only the mixer is needed, over public https. The import submodule
+      # stays unfetched.
+      - name: Check out the mixer submodule
+        if: env.RUN == 'true'
+        run: git submodule update --init --depth 1 mixer
+
+      - if: env.RUN == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          # Matches `FROM golang:` in the mixer stage of build/cdc_services/Dockerfile.
+          go-version: "1.26"
+          cache-dependency-path: mixer/go.sum
+
+      # The same loop as the Dockerfile's mixer stage, run from the mixer root.
+      - name: Apply the patches
+        if: env.RUN == 'true'
+        working-directory: mixer
+        run: |
+          set -euo pipefail
+          n=0
+          for p in "$GITHUB_WORKSPACE"/custom_dc/dfo/patches/mixer/*.patch; do
+            [ -e "$p" ] || continue
+            git apply --verbose "$p"
+            n=$((n + 1))
+          done
+          echo "applied $n patches"
+
+      - name: Build
+        if: env.RUN == 'true'
+        working-directory: mixer
+        run: go build ./...
+
+      - name: Test
+        if: env.RUN == 'true'
+        working-directory: mixer
+        run: go test ./internal/server/spanner/...
+
+  image:
+    needs: changes
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    # Every pull request's first build is cold, as in build-and-pin.yml.
+    timeout-minutes: 90
+    env:
+      RUN: ${{ needs.changes.outputs.image }}
+    steps:
+      - name: Nothing to build
+        if: env.RUN != 'true'
+        run: echo "No change to a path the image build copies."
+
+      # The same clean-up as build-and-pin.yml: the build needs more than the
+      # runner's ~14 GB free.
+      - name: Free disk space
+        if: env.RUN == 'true'
+        run: |
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/.ghcup
+          df -h /
+
+      - if: env.RUN == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The Dockerfile's mixer stage copies files out of the submodule.
+          submodules: recursive
+          persist-credentials: false
+
+      - if: env.RUN == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      # No GCP authentication: the dev environment's WIF binding admits only
+      # the dev branch, so this job cannot read the deploys' registry cache
+      # and uses the Actions cache instead. The image is discarded.
+      - name: Build without pushing
+        if: env.RUN == 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: build/cdc_services/Dockerfile
+          platforms: linux/amd64
+          provenance: false
+          push: false
+          # next.config.mjs throws on an empty DFO_SITE_ORIGIN.
+          build-args: |
+            DFO_SITE_ORIGIN=https://dfo-site.invalid
+          cache-from: type=gha,scope=dfo-services-image
+          # A failed cache export must not fail a build that succeeded.
+          cache-to: type=gha,scope=dfo-services-image,mode=max,ignore-error=true
+
+  workflow-lint:
+    if: github.event.pull_request.draft != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      # The same commands as `just workflow-lint`.
+      - name: actionlint
+        run: >-
+          docker run --rm --volume "$PWD:/repo" --workdir /repo
+          rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+          -color
+
+      - name: zizmor
+        run: pipx run --spec zizmor==1.33.1 zizmor --offline .github
+
+  # The check the branch rulesets should require. always() keeps it running
+  # when a needed job fails or is cancelled. A skipped `ci` would pass.
+  ci:
+    if: always()
+    needs: [checks, changes, mixer-patches, image, workflow-lint]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job to succeed
+        env:
+          DRAFT: ${{ github.event.pull_request.draft }}
+          RESULTS: ${{ toJSON(needs.*.result) }}
+        run: |
+          if [ "$DRAFT" = "true" ]; then
+            echo "::error::Draft pull request: mark it ready to run CI."
+            exit 1
+          fi
+          echo "$RESULTS"
+          jq -e 'all(. == "success")' <<< "$RESULTS"
