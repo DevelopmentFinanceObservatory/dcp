@@ -19,17 +19,25 @@ let capturedAgentConfig: { instruction: string; tools: unknown[] } | null =
   null;
 
 vi.mock("@google/adk", () => ({
-  FunctionTool: vi.fn().mockImplementation((config: unknown) => config),
-  Gemini: vi.fn().mockImplementation((config: unknown) => config),
-  InMemoryRunner: vi.fn().mockImplementation(() => ({
-    runEphemeral: () =>
-      (async function* () {
-        yield { final: true };
-      })(),
-  })),
+  // The code under test calls these with `new`, so each implementation is a
+  // `function` expression: Vitest rejects `new` on an arrow implementation.
+  FunctionTool: vi.fn().mockImplementation(function (config: unknown) {
+    return config;
+  }),
+  Gemini: vi.fn().mockImplementation(function (config: unknown) {
+    return config;
+  }),
+  InMemoryRunner: vi.fn().mockImplementation(function () {
+    return {
+      runEphemeral: () =>
+        (async function* () {
+          yield { final: true };
+        })(),
+    };
+  }),
   LlmAgent: vi
     .fn()
-    .mockImplementation((config: { instruction: string; tools: unknown[] }) => {
+    .mockImplementation(function (config: { instruction: string; tools: unknown[] }) {
       capturedAgentConfig = config;
       return config;
     }),
