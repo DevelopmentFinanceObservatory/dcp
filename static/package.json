@@ -62,7 +62,7 @@
     "lodash": "^4.17.21",
     "node-polyfill-webpack-plugin": "^4.1.0",
     "nodemon": "^3.1.10",
-    "papaparse": "^5.3.2",
+    "papaparse": "^5.7.1",
     "prismjs": "^1.30.0",
     "pure-rand": "^6.1.0",
     "qs": "^6.11.0",
