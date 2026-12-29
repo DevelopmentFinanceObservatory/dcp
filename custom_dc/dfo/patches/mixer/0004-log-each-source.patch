@@ -1,0 +1,168 @@
+Log what each data source took to answer.
+
+One line per source and request: the source, the response type, the time in
+milliseconds, the size in bytes and whether the read failed. It holds no
+query, node id or value.
+
+diff --git a/internal/server/datasources/datasources.go b/internal/server/datasources/datasources.go
+index f7c03281..c57b7399 100644
+--- a/internal/server/datasources/datasources.go
++++ b/internal/server/datasources/datasources.go
+@@ -17,7 +17,9 @@ package datasources
+ import (
+ 	"context"
+ 	"fmt"
++	"log/slog"
+ 	"sort"
++	"time"
+ 
+ 	"github.com/datacommonsorg/mixer/internal/merger"
+ 	pb "github.com/datacommonsorg/mixer/internal/proto"
+@@ -31,6 +33,7 @@ import (
+ 	"golang.org/x/sync/errgroup"
+ 	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
+ )
+ 
+ const (
+@@ -88,6 +91,22 @@ func (ds *DataSources) GetSources() []string {
+ 	return sources
+ }
+ 
++// logFetch logs the duration and size of a response from one source. It logs
++// nothing from the request, the response or the error, which can hold user input.
++func logFetch(source datasource.DataSource, resp any, duration time.Duration, err error) {
++	bytes := 0
++	if msg, ok := resp.(proto.Message); ok && err == nil {
++		bytes = proto.Size(msg)
++	}
++	slog.Info("Fetched from data source",
++		"source", source.Id(),
++		"response", fmt.Sprintf("%T", resp),
++		"ms", duration.Milliseconds(),
++		"bytes", bytes,
++		"failed", err != nil,
++	)
++}
++
+ // fetchAndMerge is a generic helper that fetches data from multiple sources in parallel
+ // and merges the responses using the provided fetcher and merger functions.
+ func fetchAndMerge[req any, resp any](
+@@ -103,7 +122,9 @@ func fetchAndMerge[req any, resp any](
+ 	for i, source := range sources {
+ 		i, src := i, source
+ 		errGroup.Go(func() error {
++			start := time.Now()
+ 			resp, err := fetcher(errCtx, src, in)
++			logFetch(src, resp, time.Since(start), err)
+ 			if err != nil {
+ 				return err
+ 			}
+diff --git a/internal/server/datasources/datasources_test.go b/internal/server/datasources/datasources_test.go
+index 15e24f0a..80a11d63 100644
+--- a/internal/server/datasources/datasources_test.go
++++ b/internal/server/datasources/datasources_test.go
+@@ -1,8 +1,13 @@
+ package datasources
+ 
+ import (
++	"bytes"
+ 	"context"
++	"encoding/json"
++	"errors"
++	"log/slog"
+ 	"math"
++	"strings"
+ 	"testing"
+ 
+ 	pb "github.com/datacommonsorg/mixer/internal/proto"
+@@ -11,6 +16,7 @@ import (
+ 	"github.com/google/go-cmp/cmp"
+ 	"google.golang.org/grpc/codes"
+ 	"google.golang.org/grpc/status"
++	"google.golang.org/protobuf/proto"
+ 	"google.golang.org/protobuf/testing/protocmp"
+ )
+ 
+@@ -19,10 +25,11 @@ type mockDataSource struct {
+ 	id   string
+ 	typ  datasource.DataSourceType
+ 	resp *pbv2.NodeResponse
++	err  error
+ }
+ 
+ func (m *mockDataSource) Node(ctx context.Context, req *pbv2.NodeRequest, pageSize int) (*pbv2.NodeResponse, error) {
+-	return m.resp, nil
++	return m.resp, m.err
+ }
+ 
+ func (m *mockDataSource) Id() string                      { return m.id }
+@@ -169,3 +176,45 @@ func TestNodePageSize(t *testing.T) {
+ 		t.Errorf("NodePageSize(-1) error = %v, want code %v", err, codes.InvalidArgument)
+ 	}
+ }
++
++func TestFetchAndMergeLogsEachSource(t *testing.T) {
++	var logs bytes.Buffer
++	defaultLogger := slog.Default()
++	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
++	defer slog.SetDefault(defaultLogger)
++
++	resp := &pbv2.NodeResponse{Data: map[string]*pbv2.LinkedGraph{"geoId/06": {}}}
++	ds := NewDataSources([]datasource.DataSource{
++		&mockDataSource{id: "local", resp: resp},
++		&mockDataSource{id: "remote", err: errors.New("bad node geoId/06")},
++	}, nil)
++	if _, err := ds.Node(context.Background(), &pbv2.NodeRequest{Nodes: []string{"geoId/06"}}, DefaultPageSize); err == nil {
++		t.Fatal("Node() error = nil, want error")
++	}
++
++	if strings.Contains(logs.String(), "geoId/06") {
++		t.Errorf("logs contain request content: %s", logs.String())
++	}
++	got := map[string]map[string]any{}
++	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
++		entry := map[string]any{}
++		if err := json.Unmarshal([]byte(line), &entry); err != nil {
++			t.Fatalf("json.Unmarshal(%q) error = %v", line, err)
++		}
++		if ms, ok := entry["ms"].(float64); !ok || ms < 0 {
++			t.Errorf("ms = %v, want a duration", entry["ms"])
++		}
++		source, _ := entry["source"].(string)
++		if _, ok := got[source]; ok {
++			t.Errorf("source %q logged more than once", source)
++		}
++		got[source] = map[string]any{"response": entry["response"], "bytes": entry["bytes"], "failed": entry["failed"]}
++	}
++	want := map[string]map[string]any{
++		"local":  {"response": "*v2.NodeResponse", "bytes": float64(proto.Size(resp)), "failed": false},
++		"remote": {"response": "*v2.NodeResponse", "bytes": float64(0), "failed": true},
++	}
++	if diff := cmp.Diff(want, got); diff != "" {
++		t.Errorf("logs mismatch (-want +got):\n%s", diff)
++	}
++}
+diff --git a/internal/server/handler_v2_test.go b/internal/server/handler_v2_test.go
+index 306adb3c..d4e6151f 100644
+--- a/internal/server/handler_v2_test.go
++++ b/internal/server/handler_v2_test.go
+@@ -158,6 +158,8 @@ func (m *pageSizeRecordingDataSource) Node(ctx context.Context, req *pbv2.NodeRe
+ 	return &pbv2.NodeResponse{}, nil
+ }
+ 
++func (m *pageSizeRecordingDataSource) Id() string { return "mock" }
++
+ // Diverted V2Node and V3Node are both served by the dispatcher, so they must
+ // turn NodeRequest.limit into the same page size.
+ func TestNodeLimitSetsPageSize(t *testing.T) {
+@@ -368,7 +370,7 @@ func (m *mockObservationDataSource) Observation(ctx context.Context, req *pbv2.O
+ 		},
+ 	}, nil
+ }
+-func (m *mockObservationDataSource) ID() string { return "mock" }
++func (m *mockObservationDataSource) Id() string { return "mock" }
+ 
+ func TestV2Observation_UsageLog(t *testing.T) {
+ 	tests := []struct {

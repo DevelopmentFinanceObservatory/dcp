@@ -158,7 +158,7 @@ jobs:
       - name: Test
         if: env.RUN == 'true'
         working-directory: mixer
-        run: go test ./internal/server/spanner/...
+        run: go test ./internal/server/spanner/... ./internal/merger/... ./internal/server/datasources/... ./internal/server/dispatcher/...
 
   image:
     needs: changes
