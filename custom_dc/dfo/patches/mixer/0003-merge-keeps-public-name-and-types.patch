@@ -1,0 +1,294 @@
+Keep the name and types another source gives a node ours links but lacks.
+
+A node this graph links without holding is returned as a stub: an empty name
+and the single type Thing. mergeLinkedGraph kept the stub
+and dropped the other source's copy, so the server asked that source a second
+time for the name. The merge now fills the stub from the copy it already has.
+
+diff --git a/internal/merger/merger.go b/internal/merger/merger.go
+index 0d9b4618..6d5e9c8e 100644
+--- a/internal/merger/merger.go
++++ b/internal/merger/merger.go
+@@ -36,6 +36,8 @@ import (
+ 
+ const (
+ 	MAX_SEARCH_RESULTS = 100
++
++	unresolvedNodeType = "Thing"
+ )
+ 
+ // MergeResolve merges two V2 resolve responses.
+@@ -146,9 +148,13 @@ func mergeLinkedGraph(
+ 			}
+ 			dcidSet := map[string]struct{}{}
+ 			valueSet := map[string]struct{}{}
++			unresolved := map[string][]*pb.EntityInfo{}
+ 			for _, n := range mainArcs[prop].Nodes {
+ 				if n.Dcid != "" {
+ 					dcidSet[n.Dcid] = struct{}{}
++					if IsUnresolved(n) {
++						unresolved[n.Dcid] = append(unresolved[n.Dcid], n)
++					}
+ 				} else {
+ 					valueSet[n.Value] = struct{}{}
+ 				}
+@@ -158,6 +164,7 @@ func mergeLinkedGraph(
+ 					if _, ok := dcidSet[node.Dcid]; !ok {
+ 						mainArcs[prop].Nodes = append(mainArcs[prop].Nodes, node)
+ 					}
++					resolveNodes(unresolved[node.Dcid], node)
+ 				}
+ 				if node.Value != "" {
+ 					if _, ok := valueSet[node.Value]; !ok {
+@@ -170,6 +177,33 @@ func mergeLinkedGraph(
+ 	return mainData
+ }
+ 
++// IsUnresolved checks whether an entity node is an unresolved reference.
++// NOTE: Local data sources (e.g. Spanner) emit dangling foreign-key nodes with
++// Types = ["Thing"] and empty Name. We use this heuristic instead of explicit
++// context attributes to keep data source interfaces simple and avoid extra wiring.
++func IsUnresolved(entity *pb.EntityInfo) bool {
++	return len(entity.GetTypes()) == 1 &&
++		entity.GetTypes()[0] == unresolvedNodeType &&
++		entity.GetName() == "" &&
++		entity.GetDcid() != "" &&
++		entity.GetValue() == ""
++}
++
++// resolveNodes copies the name and types of |resolved| to |unresolved| nodes with
++// the same DCID, which keep their own provenance.
++//
++// The nodes are left unresolved unless |resolved| has both.
++func resolveNodes(unresolved []*pb.EntityInfo, resolved *pb.EntityInfo) {
++	if resolved.GetName() == "" || len(resolved.GetTypes()) == 0 {
++		return
++	}
++	for _, node := range unresolved {
++		node.Name = resolved.GetName()
++		// Same order as the typeOf arc.
++		node.Types = slices.Compact(slices.Sorted(slices.Values(resolved.GetTypes())))
++	}
++}
++
+ func isEmptyLinkedGraph(linkedGraph *pbv2.LinkedGraph) bool {
+ 	return linkedGraph == nil || (len(linkedGraph.Arcs) == 0 && len(linkedGraph.Properties) == 0)
+ }
+diff --git a/internal/merger/merger_test.go b/internal/merger/merger_test.go
+index b44fd68b..91d177c3 100644
+--- a/internal/merger/merger_test.go
++++ b/internal/merger/merger_test.go
+@@ -256,6 +256,47 @@ func TestMergeLinkedGraph(t *testing.T) {
+ 				},
+ 			},
+ 		},
++		// Unresolved nodes take the remote name and types, and keep their provenance.
++		{
++			map[string]*pbv2.LinkedGraph{
++				"node1": {
++					Arcs: map[string]*pbv2.Nodes{
++						"prop1": {
++							Nodes: []*pb.EntityInfo{
++								{Dcid: "geoId/06", Types: []string{"Thing"}, ProvenanceId: "local1"},
++								{Dcid: "geoId/06", Types: []string{"Thing"}, ProvenanceId: "local2"},
++								{Dcid: "geoId/12", Name: "Local", Types: []string{"Thing"}, ProvenanceId: "local1"},
++							},
++						},
++					},
++				},
++			},
++			map[string]*pbv2.LinkedGraph{
++				"node1": {
++					Arcs: map[string]*pbv2.Nodes{
++						"prop1": {
++							Nodes: []*pb.EntityInfo{
++								{Dcid: "geoId/06", Name: "California", Types: []string{"State", "AdministrativeArea1", "State"}, ProvenanceId: "remote1"},
++								{Dcid: "geoId/12", Name: "Florida", Types: []string{"State"}, ProvenanceId: "remote1"},
++							},
++						},
++					},
++				},
++			},
++			map[string]*pbv2.LinkedGraph{
++				"node1": {
++					Arcs: map[string]*pbv2.Nodes{
++						"prop1": {
++							Nodes: []*pb.EntityInfo{
++								{Dcid: "geoId/06", Name: "California", Types: []string{"AdministrativeArea1", "State"}, ProvenanceId: "local1"},
++								{Dcid: "geoId/06", Name: "California", Types: []string{"AdministrativeArea1", "State"}, ProvenanceId: "local2"},
++								{Dcid: "geoId/12", Name: "Local", Types: []string{"Thing"}, ProvenanceId: "local1"},
++							},
++						},
++					},
++				},
++			},
++		},
+ 	} {
+ 		got := mergeLinkedGraph(c.local, c.remote)
+ 		if diff := cmp.Diff(got, c.want, cmpOpts); diff != "" {
+diff --git a/internal/server/datasources/datasources_test.go b/internal/server/datasources/datasources_test.go
+index fb2f9034..15e24f0a 100644
+--- a/internal/server/datasources/datasources_test.go
++++ b/internal/server/datasources/datasources_test.go
+@@ -55,8 +55,8 @@ func TestFederatedNodeWithDanglingEdges(t *testing.T) {
+ 	}
+ 
+ 	// Remote data source simulates the remote mixer returning the fully hydrated edge.
+-	// Note: Currently, the merger deduplicates by Dcid and keeps the first encountered
+-	// node's fields. Thus, if the local source is first, its unresolved version will be kept.
++	// Note: The merger deduplicates by Dcid and keeps the first encountered node's fields,
++	// except that an unresolved node takes the name and types of its resolved version.
+ 	remoteDS := &mockDataSource{
+ 		id:  "remote_mixer",
+ 		typ: datasource.TypeRemote,
+@@ -99,9 +99,9 @@ func TestFederatedNodeWithDanglingEdges(t *testing.T) {
+ 					"containedInPlace": {
+ 						Nodes: []*pb.EntityInfo{
+ 							{
+-								Dcid: "country/USA",
+-								// The merger keeps the first encountered node by Dcid.
+-								Types: []string{"Thing"},
++								Dcid:  "country/USA",
++								Name:  "United States",
++								Types: []string{"Country"},
+ 							},
+ 						},
+ 					},
+diff --git a/internal/server/dispatcher/unresolved_node_processor.go b/internal/server/dispatcher/unresolved_node_processor.go
+index eb6f338d..85bcb518 100644
+--- a/internal/server/dispatcher/unresolved_node_processor.go
++++ b/internal/server/dispatcher/unresolved_node_processor.go
+@@ -19,17 +19,16 @@ import (
+ 	"log/slog"
+ 	"slices"
+ 
+-	pb "github.com/datacommonsorg/mixer/internal/proto"
++	"github.com/datacommonsorg/mixer/internal/merger"
+ 	pbv2 "github.com/datacommonsorg/mixer/internal/proto/v2"
+ 	"github.com/datacommonsorg/mixer/internal/server/datasource"
+ 	"github.com/datacommonsorg/mixer/internal/server/datasources"
+ )
+ 
+ const (
+-	unresolvedNodeType = "Thing"
+-	nodeInfoProperty   = "->[name, typeOf]"
+-	predicateName      = "name"
+-	predicateTypeOf    = "typeOf"
++	nodeInfoProperty = "->[name, typeOf]"
++	predicateName    = "name"
++	predicateTypeOf  = "typeOf"
+ )
+ 
+ type entityInfo struct {
+@@ -101,7 +100,7 @@ func collectUnresolvedDCIDs(resp *pbv2.NodeResponse) []string {
+ 	for _, graph := range resp.GetData() {
+ 		for _, arc := range graph.GetArcs() {
+ 			for _, node := range arc.GetNodes() {
+-				if isUnresolved(node) {
++				if merger.IsUnresolved(node) {
+ 					dcid := node.GetDcid()
+ 					if _, exists := seen[dcid]; !exists {
+ 						seen[dcid] = struct{}{}
+@@ -117,18 +116,6 @@ func collectUnresolvedDCIDs(resp *pbv2.NodeResponse) []string {
+ 	return dcids
+ }
+ 
+-// isUnresolved checks whether an entity node is an unresolved reference.
+-// NOTE: Local data sources (e.g. Spanner) emit dangling foreign-key nodes with
+-// Types = ["Thing"] and empty Name. We use this heuristic instead of explicit
+-// context attributes to keep data source interfaces simple and avoid extra wiring.
+-func isUnresolved(entity *pb.EntityInfo) bool {
+-	return len(entity.GetTypes()) == 1 &&
+-		entity.GetTypes()[0] == unresolvedNodeType &&
+-		entity.GetName() == "" &&
+-		entity.GetDcid() != "" &&
+-		entity.GetValue() == ""
+-}
+-
+ // extractEntityInfo extracts the name and types for each DCID from a NodeResponse.
+ func extractEntityInfo(resp *pbv2.NodeResponse) map[string]*entityInfo {
+ 	infoByDcid := make(map[string]*entityInfo)
+diff --git a/internal/server/dispatcher/unresolved_node_processor_test.go b/internal/server/dispatcher/unresolved_node_processor_test.go
+index 4d9a6a56..98870c2a 100644
+--- a/internal/server/dispatcher/unresolved_node_processor_test.go
++++ b/internal/server/dispatcher/unresolved_node_processor_test.go
+@@ -21,6 +21,8 @@ import (
+ 
+ 	pb "github.com/datacommonsorg/mixer/internal/proto"
+ 	pbv2 "github.com/datacommonsorg/mixer/internal/proto/v2"
++	"github.com/datacommonsorg/mixer/internal/server/datasource"
++	"github.com/datacommonsorg/mixer/internal/server/datasources"
+ 	"github.com/google/go-cmp/cmp"
+ 	"google.golang.org/protobuf/proto"
+ 	"google.golang.org/protobuf/testing/protocmp"
+@@ -366,3 +368,70 @@ func TestUnresolvedNodeProcessor_PostProcess(t *testing.T) {
+ 		})
+ 	}
+ }
++
++// Nodes the merger resolves must not be fetched again, and must be the same as
++// the ones this processor resolves.
++func TestDispatcherNode_FetchesOnlyNodesLeftUnresolved(t *testing.T) {
++	const dcid = "geoId/06"
++	response := func(nodes ...*pb.EntityInfo) *pbv2.NodeResponse {
++		return &pbv2.NodeResponse{Data: map[string]*pbv2.LinkedGraph{
++			"geoId/06001": {Arcs: map[string]*pbv2.Nodes{"containedInPlace": {Nodes: nodes}}},
++		}}
++	}
++	nodeInfo := func(names ...string) *pbv2.NodeResponse {
++		nameNodes := &pbv2.Nodes{}
++		for _, name := range names {
++			nameNodes.Nodes = append(nameNodes.Nodes, &pb.EntityInfo{Value: name})
++		}
++		return &pbv2.NodeResponse{Data: map[string]*pbv2.LinkedGraph{
++			dcid: {Arcs: map[string]*pbv2.Nodes{
++				"name":   nameNodes,
++				"typeOf": {Nodes: []*pb.EntityInfo{{Dcid: "AdministrativeArea1"}, {Dcid: "State"}}},
++			}},
++		}}
++	}
++	types := []string{"AdministrativeArea1", "State"}
++
++	for _, tc := range []struct {
++		name       string
++		remoteNode *pb.EntityInfo
++		nodeInfo   *pbv2.NodeResponse
++		wantFetch  bool
++		wantName   string
++	}{
++		{"name and types", &pb.EntityInfo{Dcid: dcid, Name: "California", Types: types}, nodeInfo("California", "State of California"), false, "California"},
++		{"no name", &pb.EntityInfo{Dcid: dcid, Types: types}, nodeInfo("California"), true, "California"},
++		{"no types", &pb.EntityInfo{Dcid: dcid, Name: "California"}, nodeInfo("California"), true, "California"},
++		{"DCID as the name", &pb.EntityInfo{Dcid: dcid, Name: dcid, Types: types}, nodeInfo(dcid), false, dcid},
++		{"other node", &pb.EntityInfo{Dcid: "geoId/12", Name: "Florida", Types: types}, nodeInfo("California"), true, "California"},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			local := &mockSource{id: "local", nodeFunc: func(context.Context, *pbv2.NodeRequest, int) (*pbv2.NodeResponse, error) {
++				return response(&pb.EntityInfo{Dcid: dcid, Types: []string{"Thing"}, ProvenanceId: "local"}), nil
++			}}
++			fetched := false
++			remote := &mockSource{id: "remote", nodeFunc: func(_ context.Context, req *pbv2.NodeRequest, _ int) (*pbv2.NodeResponse, error) {
++				if req.GetProperty() == nodeInfoProperty {
++					fetched = true
++					return tc.nodeInfo, nil
++				}
++				return response(proto.Clone(tc.remoteNode).(*pb.EntityInfo)), nil
++			}}
++			var processor Processor = NewUnresolvedNodeProcessor(remote)
++			dispatcher := NewDispatcher([]*Processor{&processor}, datasources.NewDataSources([]datasource.DataSource{local, remote}, remote))
++
++			got, err := dispatcher.Node(context.Background(), &pbv2.NodeRequest{Nodes: []string{"geoId/06001"}, Property: "->containedInPlace"}, datasources.DefaultPageSize)
++			if err != nil {
++				t.Fatalf("Node() error = %v", err)
++			}
++			if fetched != tc.wantFetch {
++				t.Errorf("fetched = %v, want %v", fetched, tc.wantFetch)
++			}
++			want := &pb.EntityInfo{Dcid: dcid, Name: tc.wantName, Types: types, ProvenanceId: "local"}
++			gotNode := got.GetData()["geoId/06001"].GetArcs()["containedInPlace"].GetNodes()[0]
++			if diff := cmp.Diff(want, gotNode, protocmp.Transform()); diff != "" {
++				t.Errorf("node mismatch (-want +got):\n%s", diff)
++			}
++		})
++	}
++}
